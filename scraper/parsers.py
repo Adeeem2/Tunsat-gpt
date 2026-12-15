@@ -282,6 +282,114 @@ def _last_page(soup: BeautifulSoup, page_url: str) -> int:
     return last
 
 
+# --------------------------------------------------------------------------- forum tree
+# `/forums/92/`, `/forums/forums/92/` and `/forums/travelling.92/` are forum pages.
+# `/forums/travelling/` is the same forum without an id in the URL; we discover its
+# id from `html[data-container-key="node-<id>"]` after fetching it.
+_FORUM_PATH_RE = re.compile(r"^/forums/(?:forums/)?(?:[^/]+\.)?(\d+)/?$")
+_SLUG_PATH_RE = re.compile(r"^/forums/([^/]+)/?$")
+
+# Endpoints that live under /forums/ but are not forums.
+_RESERVED_FORUM_SEGMENTS = {
+    "forums",
+    "threads",
+    "members",
+    "search",
+    "whats-new",
+    "tags",
+    "categories",
+    "link-forums",
+    "attachments",
+    "account",
+    "login",
+    "register",
+    "lost-password",
+    "misc",
+    "online",
+    "help",
+    "rules",
+    "sitemap",
+    "find-threads",
+    "post-thread",
+    "conversations",
+    "goto",
+    "posts",
+    "redirect",
+    "index",
+    "latest",
+    "new-posts",
+    "featured",
+    "watched",
+    "bookmarks",
+    "news-feed",
+    "alerts",
+}
+
+
+def _is_forum_path(path: str) -> bool:
+    if _FORUM_PATH_RE.match(path):
+        return True
+    match = _SLUG_PATH_RE.match(path)
+    return bool(match and match.group(1) not in _RESERVED_FORUM_SEGMENTS)
+
+
+def _collect_forum_links(soup: BeautifulSoup, page_url: str) -> list[dict[str, Any]]:
+    """All plausible forum links on a page, deduplicated by id or path."""
+    links: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for anchor in soup.select("a[href]"):
+        href = (anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(page_url, href).split("#", 1)[0].split("?", 1)[0]
+        parsed = urlparse(url)
+        if not _is_forum_path(parsed.path):
+            continue
+        forum_id = extract_forum_id(url)
+        key = forum_id or parsed.path.rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        links.append(
+            {
+                "forum_id": forum_id,
+                "url": url,
+                "name": clean_text(anchor.get_text(" ")) or None,
+            }
+        )
+    return links
+
+
+def parse_forum_node(content: bytes | str, page_url: str) -> dict[str, Any]:
+    """Parse a forum page (or the forum index) for its id, name and child forums."""
+    soup = make_soup(content)
+
+    if _login_required(soup):
+        raise LoginRequired(page_url)
+
+    html_tag = soup.find("html")
+    container_key = (html_tag.get("data-container-key") or "") if html_tag else ""
+    forum_id = (
+        container_key[5:]
+        if container_key.startswith("node-")
+        else extract_forum_id(page_url)
+    )
+
+    title_el = soup.select_one("h1.p-title-value")
+    name = clean_text(title_el.get_text(" ")) if title_el else None
+
+    children = _collect_forum_links(soup, page_url)
+    if forum_id:
+        children = [child for child in children if child["forum_id"] != forum_id]
+
+    return {
+        "forum_id": forum_id,
+        "name": name,
+        "url": page_url,
+        "children": children,
+    }
+
+
 # --------------------------------------------------------------------------- sitemaps
 _SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 

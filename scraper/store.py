@@ -175,6 +175,15 @@ class Store:
                 (key, value),
             )
 
+    def iter_meta(self, prefix: str) -> Iterator[tuple[str, str]]:
+        """Yield ``(key, value)`` pairs whose key starts with ``prefix``."""
+        cursor = self._read.execute(
+            "SELECT key, value FROM meta WHERE key LIKE ? ORDER BY key",
+            (prefix + "%",),
+        )
+        for key, value in cursor:
+            yield key, value
+
     # ------------------------------------------------------------------ stats
     def stats(self) -> dict[str, Any]:
         by_status = dict(

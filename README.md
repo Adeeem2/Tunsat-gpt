@@ -1,8 +1,9 @@
 # tunGPT forum scraper
 
 A polite, resumable scraper for the XenForo forums at **https://www.tunisia-sat.com/forums/**.
-It discovers threads, downloads every post page, and writes clean JSONL that is ready for
-dataset inspection and fine-tuning exports.
+It can walk the **whole forum tree**, discover every thread, download every post page, and
+write clean JSONL that is ready for dataset inspection and continued pretraining of a
+Tunisian Derja language model (Arabic script **and** Arabizi).
 
 ---
 
@@ -57,6 +58,39 @@ Output goes to `data/threads.jsonl`; state lives in `data/scraper.sqlite3`.
 
 ---
 
+## Whole-site crawl
+
+The 50 conversational forums already produced ~362k threads. To expand to the rest of
+the site, run the whole-site runner (it resumes and skips everything already done):
+
+```powershell
+# Foreground
+.\run_crawl.cmd
+
+# Or detach it and close the terminal
+Start-Process cmd.exe -ArgumentList "/c","D:\PROJECT\tunGPT\run_crawl.cmd" `
+  -WorkingDirectory "D:\PROJECT\tunGPT" -WindowStyle Hidden
+```
+
+`run_crawl.cmd` now runs `discover site --with-sitemap` (whole forum tree, then all
+listing pages, then archived sitemap threads) followed by `scrape`. The original
+targeted 50-forum flow is preserved in `run_crawl_forums.cmd` (it reads
+`data/target_forums.txt`).
+
+Progress:
+
+```powershell
+python -m scraper stats --db data\scraper.sqlite3
+Get-Content data\crawl.log -Tail 20
+```
+
+Do **not** start a second crawler against the same DB/JSONL while one is running: the
+JSONL is append-only and overlapping writers produce duplicate/interleaved lines (the
+corpus builder tolerates them, but they waste space and time). `data/all_forums.csv`
+lists every discovered forum id, name and URL for review.
+
+---
+
 ## Commands
 
 All flags can be placed after the sub-command, e.g.
@@ -65,7 +99,14 @@ All flags can be placed after the sub-command, e.g.
 ### `discover` — fill the frontier
 
 ```powershell
-# Whole site via the sitemap index (hundreds of thousands of threads, slow)
+# The whole site: forum index -> every sub-forum -> every listing page.
+# Writes data/all_forums.txt and data/all_forums.csv, then queues every thread.
+python -m scraper discover site --with-sitemap
+
+# Same walk, but stop after 100 forums (useful for a trial run)
+python -m scraper discover site --max-forums 100
+
+# Whole site via the sitemap index only (hundreds of thousands of threads, slow)
 python -m scraper discover sitemap
 
 # Only some sitemap parts, useful for sampling
@@ -83,6 +124,13 @@ python -m scraper discover forum --forum 91 --forum 300 --pages 1-20
 # A text file with one URL per line (thread URLs)
 python -m scraper discover urls urls.txt
 ```
+
+`discover site` reads the forum index, follows category → forum → sub-forum links
+(`--depth`, default 4), and records every forum id in SQLite `meta` as well as
+`data/all_forums.txt` / `.csv`. It skips forums already marked done, so the 50-forum
+crawl you already finished is not repeated; it only adds the rest of the site and then
+scrapes the new threads. `--with-sitemap` additionally queues archived threads that are
+not reachable from the current listing pages (the sitemaps are large, so this adds time).
 
 Sitemap discovery stores a cursor, so re-running it resumes instead of starting over
 (`--no-resume` to ignore the cursor).
@@ -203,30 +251,51 @@ Text extraction rules (configurable/editable in `scraper/parsers.py`):
 (default `0.8 s` plus up to `0.4 s` jitter). `--concurrency` overlaps network latency but
 does not increase the global request rate.
 
-Rough numbers:
+Rough numbers (measured on this scrape):
 
-- Forum 91 has ~620 listing pages × ~20 threads ≈ 12k threads.
-- The sitemap index lists 38 files × up to 50k URLs; threads dominate the early files.
-  Expect the full site to be in the hundreds of thousands to low millions of threads.
-- At ~1 request/second, 100k pages is about 28 hours; 1M pages is about 12 days.
-  Long threads need one request per 20 posts, so budget for multi-page threads too.
+- The 50 conversational forums alone yielded ~362k threads / ~2.9M posts of raw JSONL.
+- The full forum tree adds the remaining categories; expect well over a million threads
+  if `--with-sitemap` is used. Budget multiple days at 0.15 s/request.
 
-Practical advice: start with a few forums, measure the JSONL size, then scale.
+Practical advice: let discovery finish first, measure `data/threads.jsonl`, then scrape.
+Long threads need one request per 20 posts, so budget for multi-page threads too.
 
 ---
 
-## Fine-tuning tips for this corpus
+## Corpus and training pipeline
 
-- The content is Tunisian Arabic (Derja) mixed with French and Modern Standard Arabic.
-  This is exactly what makes it valuable — avoid aggressive Arabic normalisation.
-- Filter low-signal threads: `--min-posts 2 --min-chars 200`.
-- Drop author labels with `--no-authors` if you want plain prose; keep them if you want
-  `author: text` speaker structure.
-- The `chat` export is deliberately simple: the thread title becomes the user turn and the
-  replies become the assistant turn. For real instruction tuning, keep only question-like
-  titles (e.g. those ending in `؟`) and use the best reply, not all replies.
-- Deduplicate near-identical news posts before training.
-- Redact emails, phone numbers, and other personal data before publishing a dataset.
+The `export` command is fine for inspection, but the GPT-4chan-style training pipeline
+uses a dedicated builder that keeps **Arabic-script and Arabizi** posts, drops pure
+French/English, and writes no author information:
+
+```powershell
+# 1) Build the LM corpus (dedupe, scrub PII, filter, render markers)
+python tools/build_lm_corpus.py --input data\threads.jsonl --out-dir data\lm
+
+# 2) On Kaggle (GPU): QLoRA continued pretraining of a Qwen base model
+#    see training/README.md for exact commands and sizing
+python training/train_cpt_qlora.py --model Qwen/Qwen3-4B-Base `
+  --train-file data\lm\train.jsonl --val-file data\lm\val.jsonl `
+  --output-dir out\qwen-tungpt-lora --seq-len 2048
+
+# 3) Generate replies
+python training/sample.py --model Qwen/Qwen3-4B-Base --adapter out\qwen-tungpt-lora `
+  --forum "المنتدى العام" --post "..." --num-samples 3
+```
+
+The builder renders threads as `<|thread|> forum=... title=...`, one `<|post|> ...`
+line per kept post, then `<|end|>`. It keeps Latin-script Derja (e.g. `3aslema`,
+`n7eb`, `bech`, `chnowa`) and drops pure French/English, which roughly matches a
+1.68M-post / ~257M-token corpus from the current 50-forum scrape. See
+`training/README.md` for filtering thresholds, the Kaggle setup, and model sizes that
+fit a 16 GB T4/P100.
+
+Corpus-specific tips:
+
+- Avoid aggressive Arabic normalisation; dialectal spelling is signal.
+- Announcements/stickies are dropped by default (`--no-drop-announcements` to keep them).
+- The `chat` export is still useful for a later SFT stage: question-like titles end up as
+  the user turn, replies as the assistant turn.
 - Keep the scrape date and source URL in your dataset card for provenance.
 
 ---
@@ -236,12 +305,19 @@ Practical advice: start with a few forums, measure the JSONL size, then scale.
 ```
 scraper/
   cli.py        argparse commands
-  discover.py   sitemap / forum / file discovery
+  discover.py   forum tree / sitemap / forum / file discovery
   crawl.py      thread crawler + worker pool
   fetcher.py    rate limit, retries, robots.txt
   parsers.py    XenForo HTML + sitemap XML parsing
   store.py      SQLite frontier and JSONL writer
-  export.py     text/chat fine-tuning exports
+  export.py     text/chat/sqlite exports
+tools/
+  build_lm_corpus.py   dedupe + language filter + PII scrub + markers
+  enumerate_subforums.py
+training/
+  train_cpt_qlora.py   QLoRA continued pretraining (Kaggle)
+  sample.py            reply generation / interactive REPL
+  README.md            Kaggle setup and sizing
 tests/
   test_parsers.py
 ```

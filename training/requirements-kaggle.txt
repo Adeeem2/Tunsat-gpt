@@ -1,0 +1,10 @@
+# Kaggle training stack (pip install -r training/requirements-kaggle.txt).
+# Kaggle images already ship a CUDA-enabled torch; keep it and only pin the
+# libraries that the training script actually imports.
+transformers>=4.51,<5
+datasets>=2.20,<4
+accelerate>=0.34
+peft>=0.13,<1
+bitsandbytes>=0.43
+sentencepiece
+protobuf

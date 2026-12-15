@@ -17,6 +17,7 @@ from .config import (
 from .crawl import run_scrape
 from .discover import (
     discover_forums,
+    discover_site,
     discover_sitemap,
     discover_urls,
     parse_page_spec,
@@ -106,6 +107,61 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=8,
         help="Forum listing pages fetched in parallel (default: 8)",
+    )
+
+    site = sources.add_parser(
+        "site", help="Walk the whole forum tree and discover every thread"
+    )
+    _add_network_args(site)
+    site.add_argument(
+        "--concurrency",
+        type=int,
+        default=8,
+        help="Forum listing pages fetched in parallel (default: 8)",
+    )
+    site.add_argument(
+        "--depth",
+        type=int,
+        default=4,
+        help="Maximum sub-forum depth to follow from the forum index (default: 4)",
+    )
+    site.add_argument(
+        "--max-forums",
+        type=int,
+        default=0,
+        help="Stop the forum-tree walk after N forums (0 = all)",
+    )
+    site.add_argument(
+        "--max-tree-pages",
+        type=int,
+        default=8000,
+        help="Safety cap on forum-tree pages fetched (default: 8000)",
+    )
+    site.add_argument(
+        "--max-pages",
+        type=int,
+        default=0,
+        help="Per-forum listing page cap (0 = all)",
+    )
+    site.add_argument(
+        "--with-sitemap",
+        action="store_true",
+        help="Also queue thread URLs from the sitemap index",
+    )
+    site.add_argument(
+        "--refresh-tree",
+        action="store_true",
+        help="Re-enumerate the forum tree even if it was already completed",
+    )
+    site.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignore stored forum-tree progress and per-forum cursors",
+    )
+    site.add_argument(
+        "--forums-out",
+        default="data/all_forums.txt",
+        help="Where to write the discovered forum ids (and a .csv next to it)",
     )
 
     urls = sources.add_parser("urls", help="Read thread URLs from a text file")
@@ -288,6 +344,21 @@ def main(argv: list[str] | None = None) -> int:
                     concurrency=args.concurrency,
                 )
                 log.info("Queued %d thread URLs from forum listings", added)
+            elif args.source == "site":
+                added = discover_site(
+                    fetcher,
+                    store,
+                    concurrency=args.concurrency,
+                    max_forums=args.max_forums,
+                    max_pages=args.max_pages,
+                    depth=args.depth,
+                    max_tree_pages=args.max_tree_pages,
+                    refresh=args.refresh_tree,
+                    with_sitemap=args.with_sitemap,
+                    resume=not args.no_resume,
+                    out_path=args.forums_out,
+                )
+                log.info("Queued %d thread URLs from the whole site", added)
             elif args.source == "urls":
                 added, forums = discover_urls(store, args.file)
                 log.info("Queued %d thread URLs from %s", added, args.file)
