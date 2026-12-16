@@ -88,7 +88,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--load-in-4bit", action="store_true", help="Load base in NF4")
+    parser.add_argument(
+        "--attn-implementation",
+        default="sdpa",
+        choices=["sdpa", "eager", "flash_attention_2"],
+        help="Use 'eager' if SDPA crashes with an illegal memory access on a T4",
+    )
     parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument(
+        "--dtype",
+        default="auto",
+        choices=["auto", "fp16", "bf16", "fp32"],
+        help="'auto' picks bf16 only on native Ampere+ (capability >= 8), else fp16",
+    )
+    parser.add_argument(
+        "--special-markers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="The adapter was trained with the markers as added special tokens",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -120,14 +138,26 @@ def load_model_and_tokenizer(args: argparse.Namespace):
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
+    if args.special_markers:
+        tokenizer.add_special_tokens({"additional_special_tokens": SPECIAL_TOKENS})
 
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else torch.float16
+    if args.dtype == "fp16":
+        dtype = torch.float16
+    elif args.dtype == "bf16":
+        dtype = torch.bfloat16
+    elif args.dtype == "fp32":
+        dtype = torch.float32
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        dtype = torch.bfloat16  # native bf16 only on Ampere+; T4 emulates it
+    elif torch.cuda.is_available():
+        dtype = torch.float16
+    else:
+        dtype = torch.float32
     kwargs = dict(
         torch_dtype=dtype,
         device_map="auto",
         trust_remote_code=args.trust_remote_code,
+        attn_implementation=args.attn_implementation,
     )
     if args.load_in_4bit:
         from transformers import BitsAndBytesConfig
@@ -141,7 +171,8 @@ def load_model_and_tokenizer(args: argparse.Namespace):
         kwargs.pop("torch_dtype", None)
 
     model = AutoModelForCausalLM.from_pretrained(args.model, **kwargs)
-    model.resize_token_embeddings(len(tokenizer))
+    if args.special_markers:
+        model.resize_token_embeddings(len(tokenizer))
     model.eval()
 
     if args.adapter:
@@ -153,14 +184,30 @@ def load_model_and_tokenizer(args: argparse.Namespace):
     return model, tokenizer
 
 
-def make_stopping_criteria(marker_ids: list[int]):
+def make_stopping_criteria(
+    marker_ids: list[int],
+    tokenizer=None,
+    stop_text: str | None = None,
+    prompt_len: int = 0,
+):
     from transformers import StoppingCriteria, StoppingCriteriaList
 
     class StopOnMarkers(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs) -> bool:  # noqa: ANN001
             return all(int(row[-1]) in marker_ids for row in input_ids)
 
-    return StoppingCriteriaList([StopOnMarkers()])
+    class StopOnText(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs) -> bool:  # noqa: ANN001
+            generated = input_ids[:, prompt_len:]
+            texts = tokenizer.batch_decode(generated, skip_special_tokens=False)
+            return all(stop_text in text for text in texts)
+
+    criteria = []
+    if marker_ids:
+        criteria.append(StopOnMarkers())
+    if stop_text and tokenizer is not None:
+        criteria.append(StopOnText())
+    return StoppingCriteriaList(criteria)
 
 
 def generate(args: argparse.Namespace, model, tokenizer, prompt: str) -> list[str]:
@@ -170,11 +217,12 @@ def generate(args: argparse.Namespace, model, tokenizer, prompt: str) -> list[st
     input_ids = encoded["input_ids"].to(model.device)
     attention_mask = encoded["attention_mask"].to(model.device)
 
-    marker_ids = [
-        tokenizer.convert_tokens_to_ids(token)
-        for token in ("<|end|>",)
-        if tokenizer.convert_tokens_to_ids(token) is not None
-    ]
+    prompt_len = input_ids.shape[-1]
+    marker_ids: list[int] = []
+    if args.special_markers:
+        end_id = tokenizer.convert_tokens_to_ids("<|end|>")
+        if isinstance(end_id, int) and end_id != tokenizer.unk_token_id:
+            marker_ids.append(end_id)
     eos_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else []
     stop_ids = sorted({int(i) for i in marker_ids + eos_ids if i is not None})
 
@@ -185,7 +233,12 @@ def generate(args: argparse.Namespace, model, tokenizer, prompt: str) -> list[st
         max_new_tokens=args.max_new_tokens,
         pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
         eos_token_id=stop_ids or tokenizer.eos_token_id,
-        stopping_criteria=make_stopping_criteria(stop_ids),
+        stopping_criteria=make_stopping_criteria(
+            marker_ids,
+            tokenizer=tokenizer,
+            stop_text=None if args.special_markers else "<|end|>",
+            prompt_len=prompt_len,
+        ),
     )
     if args.greedy:
         generation_kwargs.update(do_sample=False, num_beams=1)
@@ -206,7 +259,6 @@ def generate(args: argparse.Namespace, model, tokenizer, prompt: str) -> list[st
             **generation_kwargs,
         )
 
-    prompt_len = input_ids.shape[-1]
     results: list[str] = []
     for sequence in output:
         text = tokenizer.decode(sequence[prompt_len:], skip_special_tokens=True)

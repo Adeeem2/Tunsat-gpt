@@ -8,9 +8,11 @@ Expected input (built by ``tools/build_lm_corpus.py``)::
 
     {"id": "123", "text": "<|thread|> forum=... title=...\\n<|post|> ...\\n<|end|>", ...}
 
-The script adds the three markers as special tokens, packs the token stream into
-fixed-length blocks, and trains a 4-bit QLoRA adapter. It works on a single
-Kaggle T4/P100 (16 GB); see ``training/README.md`` for sizing advice.
+The markers stay plain text by default (ordinary subword tokens, no embedding
+resize, only LoRA is trained). Pass ``--special-markers`` to register them as
+single new tokens instead, which also trains the full embedding matrices. The
+script packs the token stream into fixed-length blocks and trains a LoRA
+adapter on a single GPU; see ``training/README.md`` for sizing advice.
 
 Typical Kaggle run::
 
@@ -33,6 +35,7 @@ import inspect
 import itertools
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,25 @@ from typing import Any
 log = logging.getLogger("train_cpt")
 
 SPECIAL_TOKENS = ["<|thread|>", "<|post|>", "<|end|>"]
+
+
+def choose_dtype(torch, requested: str):
+    """Pick a dtype without torch's bf16 *emulation* on pre-Ampere GPUs.
+
+    torch >= 2.9's ``is_bf16_supported()`` defaults to including emulation,
+    which returns True on a T4 and then runs every op through slow fp32
+    emulation. Turing (capability 7.5) should always use fp16.
+    """
+    if requested == "fp16":
+        return torch.float16
+    if requested == "bf16":
+        return torch.bfloat16
+    if requested == "fp32":
+        return torch.float32
+    if not torch.cuda.is_available():
+        return torch.float32
+    major, _minor = torch.cuda.get_device_capability()
+    return torch.bfloat16 if major >= 8 else torch.float16
 
 
 # --------------------------------------------------------------------------- args
@@ -100,6 +122,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
     )
     parser.add_argument("--num-proc", type=int, default=2)
+    parser.add_argument(
+        "--dataloader-num-workers",
+        type=int,
+        default=2,
+        help="0 avoids fork() hangs on Python 3.13; the packed dataset is already in RAM",
+    )
+    parser.add_argument(
+        "--single-gpu",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Expose only GPU 0. DataParallel cannot split a batch of 1 and adds a "
+            "full-size gradient buffer (~2.5 GB with trainable embeddings)."
+        ),
+    )
+    parser.add_argument(
+        "--special-markers",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Register <|thread|>, <|post|>, <|end|> as single new tokens. "
+            "This resizes the embeddings and forces the full embed_tokens and "
+            "lm_head matrices to be trained (~7 GB extra with AdamW). "
+            "Default: markers stay plain text and tokenize as ordinary subwords."
+        ),
+    )
+    parser.add_argument(
+        "--optim",
+        default="auto",
+        choices=["auto", "adamw_torch", "adafactor", "paged_adamw_8bit"],
+        help="'auto' = paged_adamw_8bit for 4-bit, adamw_torch otherwise",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--resume-from-checkpoint",
@@ -113,7 +167,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="After training, merge the adapter into a float16 model (needs lots of RAM)",
     )
     parser.add_argument("--merged-dir", default=None)
+    parser.add_argument(
+        "--dtype",
+        default="auto",
+        choices=["auto", "fp16", "bf16", "fp32"],
+        help=(
+            "Weight/compute dtype. 'auto' picks bf16 only on native Ampere+ "
+            "(capability >= 8); on a T4 it picks fp16, avoiding torch's slow "
+            "bf16 emulation."
+        ),
+    )
+    parser.add_argument(
+        "--max-val-blocks",
+        type=int,
+        default=128,
+        help="Use at most N validation blocks (0 = all). Full eval every eval-steps is slow.",
+    )
+    parser.add_argument(
+        "--per-device-eval-batch-size",
+        type=int,
+        default=1,
+        help="Eval logits are fp32: batch x seq x vocab x 4 bytes (1.24 GB at seq 2048).",
+    )
+    parser.add_argument(
+        "--allow-cpu",
+        action="store_true",
+        help="Train without a GPU; extremely slow, exists only for smoke tests",
+    )
     parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument(
+        "--attn-implementation",
+        default="sdpa",
+        choices=["sdpa", "eager", "flash_attention_2"],
+        help=(
+            "Attention kernel. Use 'eager' if SDPA hits "
+            "'CUDA error: an illegal memory access' on a T4 / sm_75."
+        ),
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -130,16 +220,19 @@ def _load_tokenizer(args: argparse.Namespace):
     tokenizer = AutoTokenizer.from_pretrained(
         args.model, trust_remote_code=args.trust_remote_code
     )
-    added = tokenizer.add_special_tokens(
-        {"additional_special_tokens": SPECIAL_TOKENS}
-    )
+    if args.special_markers:
+        added = tokenizer.add_special_tokens(
+            {"additional_special_tokens": SPECIAL_TOKENS}
+        )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
     log.info(
-        "Tokenizer loaded: vocab=%d (added %d special tokens), eos=%r pad=%r",
+        "Tokenizer loaded: vocab=%d (%s), eos=%r pad=%r",
         len(tokenizer),
-        added,
+        f"added {added} special markers"
+        if args.special_markers
+        else "markers are plain text",
         tokenizer.eos_token,
         tokenizer.pad_token,
     )
@@ -202,6 +295,8 @@ def build_datasets(args: argparse.Namespace, tokenizer) -> tuple[Any, Any | None
     val = packed.get("validation") if use_val else None
     if val is not None and len(val) == 0:
         val = None
+    if val is not None and args.max_val_blocks > 0:
+        val = val.select(range(min(len(val), args.max_val_blocks)))
 
     log.info(
         "Packed dataset: %d train blocks (%d tokens), %s validation blocks",
@@ -217,13 +312,14 @@ def load_model(args: argparse.Namespace, tokenizer):
     import torch
     from transformers import AutoModelForCausalLM
 
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    torch_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    torch_dtype = choose_dtype(torch, args.dtype)
 
     kwargs: dict[str, Any] = {
         "trust_remote_code": args.trust_remote_code,
         "torch_dtype": torch_dtype,
+        "attn_implementation": args.attn_implementation,
     }
+
     if args.load_in_4bit:
         from transformers import BitsAndBytesConfig
 
@@ -233,14 +329,39 @@ def load_model(args: argparse.Namespace, tokenizer):
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch_dtype,
         )
+
+    if torch.cuda.is_available():
+        # Pin to one GPU instead of device_map="auto": "auto" silently offloads
+        # layers to CPU when VRAM looks tight, which runs ~100x slower.
         kwargs["device_map"] = {"": torch.cuda.current_device()}
     else:
-        kwargs["device_map"] = "auto"
+        kwargs["device_map"] = "cpu"
 
-    log.info("Loading %s (%s, 4bit=%s)", args.model, torch_dtype, args.load_in_4bit)
+    log.info(
+        "Loading %s (dtype=%s, 4bit=%s, attn=%s)",
+        args.model,
+        torch_dtype,
+        args.load_in_4bit,
+        args.attn_implementation,
+    )
     model = AutoModelForCausalLM.from_pretrained(args.model, **kwargs)
-    model.resize_token_embeddings(len(tokenizer))
+    if args.special_markers:
+        model.resize_token_embeddings(len(tokenizer))
     model.config.use_cache = False
+
+    hf_map = getattr(model, "hf_device_map", None)
+    log.info("Device map: %s", hf_map or "single device")
+    if torch.cuda.is_available():
+        log.info(
+            "VRAM after load: %.2f GB allocated, %.2f GB reserved",
+            torch.cuda.memory_allocated() / 1e9,
+            torch.cuda.memory_reserved() / 1e9,
+        )
+        if hf_map and any(str(dev) == "cpu" for dev in hf_map.values()):
+            raise RuntimeError(
+                "The model was offloaded to CPU. Training would run ~100x slower. "
+                "Free the GPU (restart the session) or use a smaller model."
+            )
 
     if args.load_in_4bit:
         from peft import prepare_model_for_kbit_training
@@ -250,6 +371,10 @@ def load_model(args: argparse.Namespace, tokenizer):
         )
     elif args.gradient_checkpointing:
         model.gradient_checkpointing_enable()
+        # Checkpointing needs an input that requires grad; the frozen base provides
+        # none, so LoRA gradients would silently be None without this.
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
 
     return model
 
@@ -264,9 +389,8 @@ def attach_lora(args: argparse.Namespace, model):
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=[m.strip() for m in args.target_modules.split(",") if m.strip()],
-        # The special-token embeddings are new and randomly initialized, so they
-        # must be saved and trained alongside the LoRA weights.
-        modules_to_save=["embed_tokens", "lm_head"],
+        # Only needed when the markers are newly added random tokens.
+        modules_to_save=["embed_tokens", "lm_head"] if args.special_markers else None,
     )
     model = get_peft_model(model, config)
     model.print_trainable_parameters()
@@ -278,10 +402,14 @@ def make_training_arguments(args: argparse.Namespace, has_eval: bool):
 
     import torch
 
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    torch_dtype = choose_dtype(torch, args.dtype)
+    optim = args.optim
+    if optim == "auto":
+        optim = "paged_adamw_8bit" if args.load_in_4bit else "adamw_torch"
     kwargs: dict[str, Any] = dict(
         output_dir=args.output_dir,
         per_device_train_batch_size=args.per_device_batch_size,
+        per_device_eval_batch_size=args.per_device_eval_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
         num_train_epochs=args.num_train_epochs,
@@ -293,17 +421,18 @@ def make_training_arguments(args: argparse.Namespace, has_eval: bool):
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         max_steps=args.max_steps,
-        optim="paged_adamw_8bit" if args.load_in_4bit else "adamw_torch",
+        optim=optim,
         gradient_checkpointing=args.gradient_checkpointing,
-        bf16=use_bf16,
-        fp16=not use_bf16,
+        bf16=torch_dtype == torch.bfloat16,
+        fp16=torch_dtype == torch.float16,
         report_to=args.report_to,
         run_name=Path(args.output_dir).name,
-        dataloader_num_workers=2,
+        dataloader_num_workers=args.dataloader_num_workers,
         remove_unused_columns=False,
         seed=args.seed,
         ddp_find_unused_parameters=False,
     )
+    log.info("Optimizer: %s", optim)
     if has_eval:
         kwargs["eval_strategy"] = "steps"
         kwargs["eval_steps"] = args.eval_steps
@@ -340,7 +469,8 @@ def merge_adapter(args: argparse.Namespace, tokenizer) -> None:
         low_cpu_mem_usage=True,
         trust_remote_code=args.trust_remote_code,
     )
-    base.resize_token_embeddings(len(tokenizer))
+    if args.special_markers:
+        base.resize_token_embeddings(len(tokenizer))
     merged = PeftModel.from_pretrained(base, args.output_dir).merge_and_unload()
     merged.save_pretrained(
         merged_dir, safe_serialization=True, max_shard_size="5GB"
@@ -352,6 +482,13 @@ def merge_adapter(args: argparse.Namespace, tokenizer) -> None:
 # --------------------------------------------------------------------------- main
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.single_gpu:
+        # Must happen before torch initialises CUDA. Otherwise Trainer sees n_gpu>1
+        # and wraps the model in DataParallel, which cannot split batch=1 and
+        # allocates one flat buffer for every gradient.
+        os.environ["CUDA_VISIBLE_DEVICES"] = os.environ.get(
+            "CUDA_VISIBLE_DEVICES", "0"
+        ).split(",")[0]
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -367,9 +504,14 @@ def main(argv: list[str] | None = None) -> int:
     from transformers import DataCollatorForLanguageModeling, Trainer
 
     if not torch.cuda.is_available():
+        if not args.allow_cpu:
+            raise SystemExit(
+                "No CUDA device detected. Set Settings -> Accelerator -> GPU, then "
+                "restart the session. Pass --allow-cpu only for a smoke test "
+                "(a training step takes minutes instead of seconds)."
+            )
         log.warning(
-            "No CUDA device detected. 4-bit QLoRA needs a GPU; use --no-load-in-4bit "
-            "and expect very slow CPU training."
+            "No CUDA device. Training on CPU; this is ~100x slower than a GPU."
         )
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
@@ -429,7 +571,8 @@ def main(argv: list[str] | None = None) -> int:
             "peft": peft.__version__,
             "torch": torch.__version__,
         },
-        "special_tokens": SPECIAL_TOKENS,
+        "special_markers": bool(args.special_markers),
+        "special_tokens": SPECIAL_TOKENS if args.special_markers else [],
     }
     (Path(args.output_dir) / "run_config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

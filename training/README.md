@@ -70,6 +70,13 @@ dataset**, e.g. named `tungpt-lm`. A 600 MB corpus compresses well.
 
 1. Create a notebook, add your dataset, and select **Accelerator → GPU T4 x2**
    or **P100** (single GPU is enough; the script does not use DDP).
+
+   > **Shortcut:** `training/kaggle_qwen_cpt.ipynb` is a self-contained notebook
+   > that writes `train_cpt_qlora.py` and `sample.py` itself, finds the corpus
+   > under `/kaggle/input`, runs a dry run, trains, and zips the adapter. Upload
+   > it via **Notebooks → Import**, add the corpus dataset, enable GPU + Internet,
+   > and run all cells. You only need to upload the corpus. Regenerate it after
+   > editing the training scripts with `py tools/make_kaggle_notebook.py`.
 2. Install the pinned stack (Kaggle already has torch + CUDA):
 
    ```bash
@@ -93,16 +100,31 @@ dataset**, e.g. named `tungpt-lm`. A 600 MB corpus compresses well.
 
    Add `--max-train-tokens 30000000` for a quick 1–2 hour sanity run.
 
-4. Download `/kaggle/working/qwen3-4b-tungpt-lora` (adapter only, a few hundred
-   MB) from the notebook's Output tab.
+   On a T4 (compute capability 7.5), fused SDPA can fail with
+   `CUDA error: an illegal memory access`. Add `--attn-implementation eager` to
+   fall back to the math attention path (the Kaggle notebook does this by
+   default).
+
+   On Kaggle's T4 image (`torch 2.11.0+cu130`), bitsandbytes 4-bit also faults
+   with the same error inside `silu`/`gate_proj`. Pass `--no-load-in-4bit` to
+   train plain fp16 LoRA; 4B then needs ≈11 GB, which fits a 16 GB T4. The
+   notebook defaults to this.
+
+4. Download the output directory (the notebook uses
+   `/kaggle/working/qwen3-1.7b-tungpt-lora`; the 4B command above writes
+   `qwen3-4b-tungpt-lora`) — adapter plus the new-token `embed_tokens` /
+   `lm_head`, roughly 1–2 GB.
 
 ### Sizing on a 16 GB GPU (T4 / P100)
 
-| Model | 4-bit QLoRA | Notes |
-| --- | --- | --- |
-| `Qwen/Qwen3-1.7B-Base` | comfortable | seq 2048, batch 2–4 |
-| `Qwen/Qwen3-4B-Base` | tight but works | seq 2048, batch 1, grad checkpointing |
-| `Qwen/Qwen3-8B-Base` | very tight | use `--seq-len 1024`, batch 1, expect ~9 h for 250 M tokens |
+| Model | 4-bit QLoRA | fp16 LoRA (`--no-load-in-4bit`) | Notes |
+| --- | --- | --- | --- |
+| `Qwen/Qwen3-1.7B-Base` | comfortable | comfortable (≈4 GB) | seq 2048, batch 2–4 |
+| `Qwen/Qwen3-4B-Base` | tight but works | tight but works (≈11 GB) | seq 2048, batch 1, grad checkpointing |
+| `Qwen/Qwen3-8B-Base` | very tight | does not fit | `--seq-len 1024`, batch 1, ~9 h for 250 M tokens |
+
+Kaggle's current T4 image (`torch 2.11.0+cu130`) faults in bitsandbytes 4-bit,
+so the notebook defaults to fp16 LoRA on 1.7B.
 
 Kaggle caps GPU sessions at ~9 hours (12 h absolute). If a full epoch does not
 fit, train on a token budget (`--max-train-tokens`) with `--max-steps`, or use
@@ -112,9 +134,12 @@ fit, train on a token budget (`--max-train-tokens`) with `--max-steps`, or use
 `--merge` produces a standalone float16 model but needs ~10 GB RAM for 4B; the
 adapter alone is all you need for `training/sample.py`.
 
-The script adds `<|thread|>`, `<|post|>` and `<|end|>` as special tokens,
-resizes the embeddings, and trains `embed_tokens` + `lm_head` via
-`modules_to_save` so the new tokens are actually learned.
+The `<|thread|>`, `<|post|>` and `<|end|>` markers stay plain text and tokenize
+as ordinary subwords, so only the LoRA adapter is trained — that's the default.
+`--special-markers` registers them as single new tokens instead, which resizes
+the embeddings and trains the full `embed_tokens` + `lm_head` matrices via
+`modules_to_save` (roughly 7 GB extra with AdamW; pass the same flag to
+`training/sample.py`).
 
 ---
 
