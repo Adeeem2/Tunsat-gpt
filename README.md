@@ -265,11 +265,12 @@ Long threads need one request per 20 posts, so budget for multi-page threads too
 ## Corpus and training pipeline
 
 The `export` command is fine for inspection, but the GPT-4chan-style training pipeline
-uses a dedicated builder that keeps **Arabic-script and Arabizi** posts, drops pure
-French/English, and writes no author information:
+uses a dedicated builder that excludes forum 66 (`English & French discussion`),
+keeps posts from every other forum regardless of language, removes author
+information, and scrubs common PII:
 
 ```powershell
-# 1) Build the LM corpus (dedupe, scrub PII, filter, render markers)
+# 1) Build the LM corpus (dedupe, PII scrub, forum-66 exclusion, render markers)
 python tools/build_lm_corpus.py --input data\threads.jsonl --out-dir data\lm
 
 # 2) On Kaggle (GPU): QLoRA continued pretraining of a Qwen base model
@@ -284,9 +285,9 @@ python training/sample.py --model Qwen/Qwen3-4B-Base --adapter out\qwen-tungpt-l
 ```
 
 The builder renders threads as `<|thread|> forum=... title=...`, one `<|post|> ...`
-line per kept post, then `<|end|>`. It keeps Latin-script Derja (e.g. `3aslema`,
-`n7eb`, `bech`, `chnowa`) and drops pure French/English, which roughly matches a
-1.68M-post / ~257M-token corpus from the current 50-forum scrape. See
+line per kept post, then `<|end|>`. Long threads are split into continuation chunks
+with the same markers instead of truncating posts. Arabic-script, Arabizi, French,
+English and mixed posts are all kept, except forum 66. See
 `training/README.md` for filtering thresholds, the Kaggle setup, and model sizes that
 fit a 16 GB T4/P100.
 
@@ -312,7 +313,7 @@ scraper/
   store.py      SQLite frontier and JSONL writer
   export.py     text/chat/sqlite exports
 tools/
-  build_lm_corpus.py   dedupe + language filter + PII scrub + markers
+  build_lm_corpus.py   dedupe + forum-66 exclusion + PII scrub + chunking + markers
   enumerate_subforums.py
 training/
   train_cpt_qlora.py   QLoRA continued pretraining (Kaggle)

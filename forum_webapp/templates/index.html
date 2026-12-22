@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>tunGPT — مولّد مواضيع المنتدى</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f766e'/%3E%3Ctext x='32' y='44' font-size='34' text-anchor='middle' fill='white' font-family='Tahoma,sans-serif'%3Eت%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">ت</span>
+        <div>
+          <h1>tunGPT <span class="brand-sub">مولّد مواضيع المنتدى</span></h1>
+          <p class="tagline">اكتب عنوان الموضوع واختر المنتدى، والنموذج يولّد المنشور الأول ثم الثاني.</p>
+        </div>
+      </div>
+      <div class="model-pill" title="{{ model.checkpoint }}">
+        <span class="dot" aria-hidden="true"></span>
+        <span><code>{{ model.name }}</code></span>
+        <span class="pill-divider">•</span>
+        <span>{{ "%.1f"|format(model.params / 1000000) }}M</span>
+        <span class="pill-divider">•</span>
+        <span>{{ model.device }}</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel form-panel" aria-labelledby="form-title">
+        <h2 id="form-title" class="sr-only">إعدادات الموضوع</h2>
+        <form id="generate-form" novalidate>
+          <div class="field">
+            <label for="forum">المنتدى</label>
+            <div class="select-wrap">
+              <select id="forum" name="forum" required>
+                {% for forum in forums %}
+                <option value="{{ forum }}"{% if loop.first %} selected{% endif %}>{{ forum }}</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <div class="field field-grow">
+            <div class="label-row">
+              <label for="title">عنوان الموضوع</label>
+              <span class="hint">حتى {{ defaults.max_title_chars }} حرفاً</span>
+            </div>
+            <input
+              id="title"
+              name="title"
+              type="text"
+              maxlength="{{ defaults.max_title_chars }}"
+              placeholder="مثال: غلاء المعيشة في تونس"
+              autocomplete="off"
+              dir="auto"
+              required
+            >
+          </div>
+
+          <div class="field field-seed">
+            <label for="seed">البذرة <span class="label-optional">(اختياري)</span></label>
+            <input
+              id="seed"
+              name="seed"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]*"
+              placeholder="عشوائي"
+              autocomplete="off"
+              title="اتركها فارغة لنتيجة مختلفة كل مرة، أو أدخل رقماً لإعادة نفس النتيجة"
+            >
+          </div>
+
+          <button id="generate-btn" class="primary-btn" type="submit">
+            <span class="btn-label">ولّد المنشورين</span>
+            <span class="spinner" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <div class="suggestions" aria-label="أمثلة لعناوين">
+          <span>أفكار سريعة:</span>
+          <button type="button" class="chip" data-title="غلاء المعيشة في تونس">غلاء المعيشة في تونس</button>
+          <button type="button" class="chip" data-title="كيفاش نحافظ على بطارية الهاتف؟">بطارية الهاتف</button>
+          <button type="button" class="chip" data-title="أحسن مطعم في تونس">أحسن مطعم في تونس</button>
+        </div>
+      </section>
+
+      <div id="error-box" class="alert" role="alert" hidden></div>
+
+      <section id="results" class="results" aria-live="polite" hidden>
+        <div class="results-head">
+          <div>
+            <h2>النتيجة</h2>
+            <p id="result-meta" class="result-meta"></p>
+          </div>
+          <div class="result-actions">
+            <button id="copy-all-btn" class="ghost-btn" type="button">نسخ المنشورين</button>
+          </div>
+        </div>
+
+        <div class="posts">
+          <article class="post-card" data-post="1">
+            <header class="post-head">
+              <div class="post-title">
+                <span class="post-number">1</span>
+                <h3>المنشور الأول</h3>
+              </div>
+              <button class="copy-btn" type="button" data-copy-post="1">نسخ</button>
+            </header>
+            <p class="post-text" id="post-1-text"></p>
+            <p class="post-empty" id="post-1-empty" hidden></p>
+            <footer class="post-foot" id="post-1-foot"></footer>
+          </article>
+
+          <article class="post-card" data-post="2">
+            <header class="post-head">
+              <div class="post-title">
+                <span class="post-number">2</span>
+                <h3>المنشور الثاني</h3>
+              </div>
+              <button class="copy-btn" type="button" data-copy-post="2">نسخ</button>
+            </header>
+            <p class="post-text" id="post-2-text"></p>
+            <p class="post-empty" id="post-2-empty" hidden></p>
+            <footer class="post-foot" id="post-2-foot"></footer>
+          </article>
+        </div>
+
+        <details class="raw-details">
+          <summary>عرض النص الخام الذي أُرسل للنموذج</summary>
+          <pre id="raw-thread" dir="auto"></pre>
+        </details>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <span>النموذج: <code>{{ model.name }}</code></span>
+      <span>الخطوة: {{ model.step if model.step is not none else "—" }}</span>
+      {% if model.val_loss is not none %}<span>val_loss: {{ "%.4f"|format(model.val_loss) }}</span>{% endif %}
+      <span>السياق: {{ defaults.context_limit }} رمز</span>
+      <span>الحرارة: {{ defaults.temperature }}</span>
+    </footer>
+  </div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

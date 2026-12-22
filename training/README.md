@@ -5,7 +5,7 @@ pretraining** of a base Qwen model on forum threads, not instruction tuning.
 
 ```
 data/threads.jsonl
-        │  tools/build_lm_corpus.py   (dedupe, PII scrub, Arabic + Arabizi filter)
+        │  tools/build_lm_corpus.py   (dedupe, PII scrub, forum-66 exclusion, chunking)
         ▼
 data/lm/train.jsonl, data/lm/val.jsonl
         │  training/train_cpt_qlora.py (Kaggle GPU, 4-bit QLoRA)
@@ -44,22 +44,27 @@ What it keeps and drops:
 
 | Category | Decision |
 | --- | --- |
-| Arabic-script posts | kept |
-| Arabizi posts (`3aslema`, `n7eb`, `bech`, `chnowa`, …) | kept |
-| Pure French / English / other Latin posts | dropped |
+| Forum 66 (`English & French discussion`) | dropped entirely |
+| Posts from all other forums (Arabic, Arabizi, French, English, mixed) | kept |
 | Posts with fewer than `--min-post-chars` chars or no letters | dropped |
 | Announcements / stickies (title starts with إعلان, مثبت, …) | dropped |
 | Threads with < 2 kept posts or < 120 kept chars | dropped |
+| Long threads over `--max-posts` / `--max-thread-chars` | split into continuation chunks, no posts dropped |
 | Duplicate thread copies (earlier overlapping crawler runs) | richest copy kept |
 | URLs, e-mails, phone numbers, @handles | replaced with a space |
 | Author names / user ids | never written |
 
 Defaults are in `python tools/build_lm_corpus.py --help`; the useful knobs are
-`--arabic-ratio` (default 0.5), `--arabizi-min` (default 1), `--val-ratio`
-(default 0.01) and `--val-after` for a time-based validation hold-out.
+`--max-posts` (default 80) and `--max-thread-chars` (default 20000) for chunk
+size, `--min-posts` / `--min-chars` for thread filtering, and `--val-ratio`
+(default 0.01) and `--val-after` for validation. All chunks of one thread go to
+the same split.
 
 Output: `data/lm/train.jsonl`, `data/lm/val.jsonl`, `data/lm/meta.json` with
-counts and an estimated token count (chars / 2.5).
+counts and an estimated token count (chars / 2.5). Split threads produce
+multiple records (same `thread_id`, with `part` / `n_parts` fields). Chunks
+default to at most 80 posts / 20k chars; training's `--max-thread-tokens`
+defaults to 32768 so normal chunks are not truncated.
 
 Upload `train.jsonl` (and optionally `val.jsonl`) to Kaggle as a **private
 dataset**, e.g. named `tungpt-lm`. A 600 MB corpus compresses well.

@@ -9,3 +9,4 @@ out/
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
+/experiments/scratch_gpt/runs/

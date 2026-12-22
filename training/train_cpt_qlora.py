@@ -82,8 +82,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-thread-tokens",
         type=int,
-        default=8192,
-        help="Truncate a single thread to this many tokens before packing",
+        default=32768,
+        help=(
+            "Truncate a single corpus record to this many tokens before packing "
+            "(default 32768; corpus chunks are sized to fit)"
+        ),
     )
     parser.add_argument(
         "--max-train-tokens",
@@ -513,6 +516,11 @@ def main(argv: list[str] | None = None) -> int:
         log.warning(
             "No CUDA device. Training on CPU; this is ~100x slower than a GPU."
         )
+    log.info(
+        "CUDA devices visible: %d (single_gpu=%s)",
+        torch.cuda.device_count(),
+        args.single_gpu,
+    )
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
     tokenizer = _load_tokenizer(args)
